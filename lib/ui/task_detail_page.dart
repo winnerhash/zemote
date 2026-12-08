@@ -46,6 +46,12 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
           {
             ...widget.scope,
             'taskId': widget.task['taskId'] ?? widget.task['id'],
+            // Official mobile first-screen budget: bound the message count
+            // and the serialized response size. Oversized bodies arrive as
+            // elided previews (bodyRefs) instead of blocking the transfer;
+            // this page renders a summary view, so previews are enough.
+            'messageLimit': 10,
+            'byteBudget': 200 * 1024,
           },
         ],
         // Long-context snapshots can be large/slow to build on the desktop.

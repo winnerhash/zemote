@@ -4,9 +4,11 @@ import 'dart:convert';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../protocol/channel_client.dart';
 import '../protocol/conversation.dart';
+import '../protocol/conversation_cache.dart';
 import '../protocol/zemote_client.dart';
 import '../state/log_store.dart';
 import 'diff_view.dart';
@@ -235,6 +237,12 @@ class _ChatPageState extends State<ChatPage> {
   bool _loadingOlder = false;
   bool _showSlash = false;
   String? _progress;
+
+  /// Local snapshot cache (instant re-open via watermark resume). Null when
+  /// storage is unavailable (e.g. web build) — everything degrades to the
+  /// plain full-snapshot flow.
+  ConversationCache? _cache;
+  Timer? _cacheSaveTimer;
   final List<_PendingFile> _pendingFiles = [];
   double? _uploadProgress;
   WorkspacePrep? _prep;
@@ -307,6 +315,9 @@ class _ChatPageState extends State<ChatPage> {
   @override
   void dispose() {
     _loadingTimer?.cancel();
+    // Persist the final state before tearing the subscription down.
+    _cacheSaveTimer?.cancel();
+    _saveCacheNow();
     _subscription?.dispose();
     VoiceModelEvents.changed.removeListener(_loadVoiceAvailability);
     _voiceTranscriber?.dispose();
@@ -393,8 +404,25 @@ class _ChatPageState extends State<ChatPage> {
       if (!ready) setState(() => _loadingStalled = true);
     });
     try {
+      // Instant re-open: seed the subscription state from the local cache
+      // and subscribe with the cached watermark. The server acks
+      // mode="resume" (deltas only) when the watermark is still valid, or
+      // mode="snapshot" when it rolled — both render through the seeded
+      // content, so the user sees the conversation instead of a spinner.
+      final cache = await _loadCache();
+      ConversationState? seed;
+      final entry = cache?.load(_workspaceCacheKey, sessionId);
+      if (entry != null) {
+        seed = ConversationState();
+        try {
+          seed.restoreFromCache(entry);
+          log('[chat] cache seed: ${seed.rows.length} rows @seq ${seed.seq}');
+        } catch (_) {
+          seed = null;
+        }
+      }
       final sub = await _transport
-          .subscribe(sessionId)
+          .subscribe(sessionId, seed: seed)
           .timeout(const Duration(seconds: 180));
       if (!mounted) {
         await sub.dispose();
@@ -407,6 +435,7 @@ class _ChatPageState extends State<ChatPage> {
       sub.state.addListener(_scrollToBottom);
       sub.state.addListener(_dedupeEchoes);
       sub.state.addListener(_refreshPlanIfNeeded);
+      sub.state.addListener(_scheduleCacheSave);
       // Initial snapshots and auto-loaded history can change the list height
       // over multiple frames. Force the first open to the newest message;
       // later streaming updates still use the conditional follow behavior.
@@ -437,6 +466,37 @@ class _ChatPageState extends State<ChatPage> {
     if (_loadingStalled && mounted) {
       setState(() => _loadingStalled = false);
     }
+  }
+
+  String get _workspaceCacheKey =>
+      '${widget.scope['workspaceIdentity'] ?? widget.scope['workspacePath']}';
+
+  Future<ConversationCache?> _loadCache() async {
+    if (_cache != null) return _cache;
+    try {
+      _cache = ConversationCache(await getApplicationSupportDirectory());
+    } catch (_) {
+      // Web build / storage unavailable — plain full-snapshot flow.
+    }
+    return _cache;
+  }
+
+  /// Debounced cache persistence: writes only server-confirmed state, at
+  /// most once every 3s during streaming.
+  void _scheduleCacheSave() {
+    final state = _state;
+    if (state == null || !state.serverConfirmed) return;
+    _cacheSaveTimer?.cancel();
+    _cacheSaveTimer = Timer(const Duration(seconds: 3), _saveCacheNow);
+  }
+
+  void _saveCacheNow() {
+    final state = _state;
+    final sessionId = _sessionId;
+    final cache = _cache;
+    if (state == null || sessionId == null || cache == null) return;
+    if (!state.ready || !state.serverConfirmed) return;
+    cache.save(_workspaceCacheKey, sessionId, state.toCache());
   }
 
   /// Body shown while the conversation snapshot has not arrived yet. Spinner
@@ -1134,6 +1194,10 @@ class _ChatPageState extends State<ChatPage> {
                   animation: state,
                   builder: (context, _) => _ContextUsageBar(state: state),
                 ),
+              // Cache-seeded state renders at once; this bar shows until the
+              // server confirms the watermark (resume deltas or a snapshot).
+              if (state != null && state.ready && !state.serverConfirmed)
+                const LinearProgressIndicator(minHeight: 2),
               Expanded(
                 child: (state != null && state.ready)
                     ? AnimatedBuilder(

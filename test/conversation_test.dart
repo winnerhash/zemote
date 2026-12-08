@@ -505,6 +505,111 @@ void main() {
       expect(state.sessions['main-1']!.parentSessionId, isNull);
     });
   });
+
+  group('ConversationState cache roundtrip (watermark resume)', () {
+    test('toCache → restoreFromCache preserves renderable state', () {
+      final state = ConversationState();
+      _injectSnapshot(
+        state,
+        seq: 42,
+        revision: 7,
+        totalCount: 12,
+        firstRowId: 3,
+        rows: [
+          {'rowId': 3, 'kind': 'user', 'text': '早'},
+          {'rowId': 4, 'kind': 'assistantText', 'text': '晚'},
+        ],
+        snapshot: {
+          'logEpoch': 'epoch-9',
+          'revision': 7,
+          'sessionId': 'sess_x',
+        },
+      );
+      // historyExhausted only flips through loadOlder; force it here.
+      state.historyExhausted = true;
+      expect(state.serverConfirmed, isTrue);
+
+      final restored = ConversationState();
+      restored.restoreFromCache(state.toCache());
+
+      expect(restored.ready, isTrue);
+      expect(restored.serverConfirmed, isFalse);
+      expect(restored.seq, 42);
+      expect(restored.logEpoch, 'epoch-9');
+      expect(restored.firstRowId, 3);
+      expect(restored.totalCount, 12);
+      expect(restored.historyExhausted, isTrue);
+      expect(restored.revision, 7);
+      expect(restored.rows, hasLength(2));
+      expect(restored.rows[1]['text'], '晚');
+    });
+
+    test('restored state applies resume deltas from its watermark', () {
+      final state = ConversationState();
+      _injectSnapshot(
+        state,
+        seq: 10,
+        rows: [
+          {'rowId': 1, 'kind': 'user', 'text': 'a'},
+        ],
+        snapshot: {'logEpoch': 'epoch-1'},
+      );
+
+      final restored = ConversationState();
+      restored.restoreFromCache(state.toCache());
+
+      // Server resume deltas continue at the cached watermark.
+      restored.applyFrame({
+        'payload': {
+          'kind': 'deltas',
+          'deltas': [
+            {
+              'op': 'row.appended',
+              'row': {'rowId': 2, 'kind': 'assistantText', 'text': 'b'},
+            },
+          ],
+        },
+        'fromSeq': 10,
+        'toSeq': 11,
+      }, onGap: () => fail('resume deltas must continue from the cached seq'));
+
+      expect(restored.serverConfirmed, isTrue);
+      expect(restored.rows, hasLength(2));
+      expect(restored.seq, 11);
+    });
+
+    test('stale watermark (fromSeq mismatch) triggers the gap path', () {
+      final state = ConversationState();
+      _injectSnapshot(state, seq: 10, snapshot: {'logEpoch': 'epoch-1'});
+      final restored = ConversationState();
+      restored.restoreFromCache(state.toCache());
+
+      var gapped = false;
+      restored.applyFrame({
+        'payload': {
+          'kind': 'deltas',
+          'deltas': [
+            {
+              'op': 'row.appended',
+              'row': {'rowId': 5, 'kind': 'user', 'text': 'x'},
+            },
+          ],
+        },
+        'fromSeq': 99,
+        'toSeq': 100,
+      }, onGap: () => gapped = true);
+
+      expect(gapped, isTrue);
+      // The delta must NOT be applied on a gap.
+      expect(restored.rows, hasLength(0));
+    });
+
+    test('restoreFromCache rejects unknown cache versions', () {
+      final restored = ConversationState();
+      restored.restoreFromCache({'v': 99});
+      expect(restored.ready, isFalse);
+    });
+  });
 }
 
 void _injectSnapshot(
@@ -544,3 +649,4 @@ void _injectSessionsSnapshot(
     'toSeq': 1,
   }, onGap: () => fail('unexpected gap'));
 }
+

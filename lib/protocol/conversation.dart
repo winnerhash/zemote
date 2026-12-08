@@ -88,9 +88,11 @@ class ConversationTransport {
     });
   }
 
-  Future<ConversationSubscription> subscribe(String sessionId) async {
+  Future<ConversationSubscription> subscribe(String sessionId,
+      {ConversationState? seed}) async {
     await handshake();
-    final subscription = ConversationSubscription._(this, sessionId);
+    final subscription =
+        ConversationSubscription._(this, sessionId, seed: seed);
     try {
       await subscription._start();
     } catch (_) {
@@ -793,6 +795,20 @@ abstract class _SubscriptionBase<T extends ChangeNotifier> {
   int get _resyncSeq => 0;
   String? get _resyncEpoch => null;
 
+  /// Whether [state] holds a consistent, renderable snapshot — the gate for
+  /// the subscribe watermark (both concrete states track `ready`).
+  bool get _stateReady => false;
+
+  /// Watermark for subscribe resume: (logEpoch, seq) the state currently
+  /// holds, or null when there is nothing consistent to resume from.
+  /// Subclasses expose their seq/logEpoch via [_resyncSeq]/[_resyncEpoch].
+  Map<String, dynamic>? get _resumeBase {
+    if (!_stateReady) return null;
+    final epoch = _resyncEpoch;
+    if (epoch == null || epoch.isEmpty) return null;
+    return {'logEpoch': epoch, 'seq': _resyncSeq};
+  }
+
   void _purgeFragments() {
     if (_disposed) return;
     final stale = <String>[];
@@ -815,11 +831,22 @@ abstract class _SubscriptionBase<T extends ChangeNotifier> {
         _handleWireFrame,
         arg: _transport.scope,
       );
+      // Watermark resume: when this state already holds a consistent
+      // (logEpoch, seq) — restored from the local cache or surviving a
+      // bridge/relay reconnect — ask the server to continue from there.
+      // The server acks mode="resume" (deltas only, no snapshot) when the
+      // base is still valid, and mode="snapshot" (full tail window) when
+      // the log rolled past it; both land through the same frame path.
+      final base = _resumeBase;
       final res = await _transport._channels.call(
         ConversationTransport.channel,
         _subscribeMethod,
         [
-          {..._transport.scope, ..._subscribeArgs}
+          {
+            ..._transport.scope,
+            ..._subscribeArgs,
+            if (base != null) 'base': base,
+          }
         ],
         // The desktop may need to warm the session runtime before answering —
         // give the subscribe call generous room instead of timing out at the
@@ -828,7 +855,8 @@ abstract class _SubscriptionBase<T extends ChangeNotifier> {
       );
       final ack = (res as Map?)?['ack'] as Map?;
       _subscriptionId = ack?['subscriptionId'] as String?;
-      _transport._log('[$_logTag] subscribed $topic id=$_subscriptionId');
+      _transport._log('[$_logTag] subscribed $topic id=$_subscriptionId '
+          'mode=${ack?['mode'] ?? '?'}');
       if (_subscriptionId == null) {
         throw StateError('$_subscribeMethod: missing ack.subscriptionId');
       }
@@ -1013,8 +1041,9 @@ class ConversationSubscription extends _SubscriptionBase<ConversationState> {
   DateTime _lastFrameAt = DateTime.now();
   Timer? _watchdog;
 
-  ConversationSubscription._(ConversationTransport transport, this.sessionId)
-      : super(transport, ConversationState(), 'v4');
+  ConversationSubscription._(ConversationTransport transport, this.sessionId,
+      {ConversationState? seed})
+      : super(transport, seed ?? ConversationState(), 'v4');
 
   @override
   String get _frameEventName => 'onDynamicConversationFrame';
@@ -1033,6 +1062,8 @@ class ConversationSubscription extends _SubscriptionBase<ConversationState> {
   @override
   String get topic => 'conversation/$sessionId';
   @override
+  bool get _stateReady => state.ready;
+  @override
   int get _resyncSeq => state.seq;
   @override
   String? get _resyncEpoch => state.logEpoch;
@@ -1041,6 +1072,17 @@ class ConversationSubscription extends _SubscriptionBase<ConversationState> {
   void _onSubscribeAck(Map<String, dynamic> ack) {
     if (ack['logEpoch'] is String) {
       state.logEpoch = ack['logEpoch'] as String;
+    }
+    // Official desktop open diagnostics (conversation subscribe ack only):
+    // makes cold-restore vs transfer cost visible in the protocol log.
+    final timing = ack['openTiming'];
+    if (timing is Map) {
+      _transport._log('[$_logTag] openTiming '
+          'restore=${timing['cliSessionRestoreMs']}ms '
+          'history=${timing['historyReadyMs']}ms '
+          'encode=${timing['initialFrameEncodeMs']}ms '
+          'rows=${timing['snapshotRowCount']} '
+          'runtime=${timing['sessionRuntimeState'] ?? '?'}');
     }
   }
 
@@ -1321,6 +1363,8 @@ class SessionsIndexSubscription extends _SubscriptionBase<SessionsIndexState> {
   String get topic =>
       'sessions-index/${_transport.scope['workspaceIdentity'] ?? _transport.scope['workspacePath']}';
   @override
+  bool get _stateReady => state.ready;
+  @override
   int get _resyncSeq => state.seq;
   @override
   String? get _resyncEpoch => state.logEpoch;
@@ -1355,12 +1399,19 @@ class ConversationState extends ChangeNotifier {
   bool ready = false;
   bool historyExhausted = false;
 
+  /// True once any server frame has landed on this state instance. A state
+  /// restored from the local cache starts `ready` (content renders at once)
+  /// with serverConfirmed=false — the UI shows a syncing hint until the
+  /// server's resume deltas or a fresh snapshot validate the watermark.
+  bool serverConfirmed = false;
+
   void applyFrame(
     Map<String, dynamic> frame, {
     required void Function() onGap,
   }) {
     final payload = frame['payload'];
     if (payload is! Map) return;
+    serverConfirmed = true;
     final toSeq = (frame['toSeq'] as num?)?.toInt() ?? seq;
 
     if (payload['kind'] == 'snapshot') {
@@ -1483,6 +1534,45 @@ class ConversationState extends ChangeNotifier {
   }
 
   Map<String, dynamic>? _pendingPatch;
+
+  /// Serializable form for the local conversation cache. The snapshot's
+  /// `rows` subtree is stripped (rows are serialized separately; the
+  /// snapshot map references the same data inline).
+  Map<String, dynamic> toCache() {
+    final snap = snapshot == null ? null : ({...snapshot!}..remove('rows'));
+    return {
+      'v': 1,
+      'seq': seq,
+      'logEpoch': logEpoch,
+      'firstRowId': firstRowId,
+      'totalCount': totalCount,
+      'historyExhausted': historyExhausted,
+      if (snap != null) 'snapshot': snap,
+      'rows': rows,
+    };
+  }
+
+  /// Restores state from a cache entry written by [toCache]. Marks the state
+  /// ready so the UI renders immediately; [serverConfirmed] stays false until
+  /// the server's first frame (resume deltas or a fresh snapshot) lands. A
+  /// stale watermark (server log rolled past it) degrades through the
+  /// normal subscribe-snapshot / gap-resync paths, never garbage merges.
+  void restoreFromCache(Map<String, dynamic> cache) {
+    if (cache['v'] != 1) return;
+    seq = (cache['seq'] as num?)?.toInt() ?? 0;
+    logEpoch = cache['logEpoch'] as String?;
+    firstRowId = (cache['firstRowId'] as num?)?.toInt();
+    totalCount = (cache['totalCount'] as num?)?.toInt() ?? 0;
+    historyExhausted = cache['historyExhausted'] as bool? ?? false;
+    final snap = cache['snapshot'];
+    snapshot = snap is Map ? snap.cast<String, dynamic>() : null;
+    final rawRows = cache['rows'];
+    rows = rawRows is List
+        ? rawRows.whereType<Map>().map((e) => e.cast<String, dynamic>()).toList()
+        : [];
+    ready = true;
+    notifyListeners();
+  }
 
   /// Optimistic local update (command already accepted; the confirming
   /// `state.updated` frame may lag). Merges into snapshot immediately.
