@@ -2,11 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'connection_params.dart';
 import 'device_info.dart';
 import 'relay_http.dart';
+import 'relay_socket.dart';
 
 enum RelayState {
   idle,
@@ -70,7 +70,7 @@ class RelayClient {
   static const reconnectWaitTimeout = Duration(seconds: 20);
   static const _deadLinkThreshold = Duration(seconds: 25);
 
-  WebSocketChannel? _socket;
+  RelaySocket? _socket;
   StreamSubscription? _socketSub;
   int _socketGeneration = 0;
   bool _connectInFlight = false;
@@ -134,7 +134,7 @@ class RelayClient {
     final generation = ++_socketGeneration;
     await _socketSub?.cancel();
     _socketSub = null;
-    _socket?.sink.close();
+    _socket?.close();
     _socket = null;
     _lastPairStatusAckAt = DateTime.now();
     _lastInboundAt = DateTime.now();
@@ -165,10 +165,11 @@ class RelayClient {
 
     final uri = params.relayWsUri(token: token);
     _log('[relay] connecting ${_safeUriForLog(uri)}');
-    WebSocketChannel socket;
+    RelaySocket socket;
     try {
-      socket = WebSocketChannel.connect(uri);
-      await socket.ready;
+      // dart:io path negotiates permessage-deflate (see relay_socket_io.dart);
+      // the call awaits the WS upgrade.
+      socket = await RelaySocket.connect(uri);
     } catch (e) {
       _connectInFlight = false;
       _log('[relay] connect failed: $e');
@@ -178,12 +179,12 @@ class RelayClient {
       return;
     }
     if (_disposed) {
-      socket.sink.close();
+      socket.close();
       _connectInFlight = false;
       return;
     }
     if (generation != _socketGeneration) {
-      socket.sink.close();
+      socket.close();
       _connectInFlight = false;
       return;
     }
@@ -214,7 +215,7 @@ class RelayClient {
     final socket = _socket;
     if (socket == null) return;
     if (verboseFrames) _log('[relay] >> ${jsonEncode(frame)}');
-    socket.sink.add(jsonEncode(frame));
+    socket.add(jsonEncode(frame));
   }
 
   Uri _safeUriForLog(Uri uri) {
@@ -357,7 +358,7 @@ class RelayClient {
         _setState(RelayState.kicked);
         _intentionallyClosed = true;
         _failureController.add(RelayFailure('kicked', message));
-        _socket?.sink.close();
+        _socket?.close();
         break;
       case 'DEVICE_OFFLINE':
         // Desktop dropped (remote control off / app quit / network). If we
@@ -378,14 +379,14 @@ class RelayClient {
         _setState(RelayState.error);
         _failureController.add(
             RelayFailure('auth-failed', message ?? '设备不属于当前登录账号'));
-        _socket?.sink.close();
+        _socket?.close();
         break;
       case 'WRONG_PARAM':
         _intentionallyClosed = true;
         _setState(RelayState.error);
         _failureController.add(
             RelayFailure('invalid-mobile-connection', message ?? '连接参数无效'));
-        _socket?.sink.close();
+        _socket?.close();
         break;
       case 'INTERNAL':
         if (state == RelayState.paired ||
@@ -530,7 +531,7 @@ class RelayClient {
     final socket = _socket;
     _socket = null;
     try {
-      await socket?.sink.close(3000, 'debug-drop');
+      await socket?.close(3000, 'debug-drop');
     } catch (_) {}
     _handleSocketClosed(1006, 'debug-drop', generation: _socketGeneration);
   }
@@ -543,7 +544,7 @@ class RelayClient {
     _reconnectTimer?.cancel();
     _rewaitTimer?.cancel();
     await _socketSub?.cancel();
-    _socket?.sink.close();
+    _socket?.close();
     _setState(RelayState.closed);
     await _payloadController.close();
     await _failureController.close();

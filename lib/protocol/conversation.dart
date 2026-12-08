@@ -737,6 +737,12 @@ abstract class _SubscriptionBase<T extends ChangeNotifier> {
   final _fragments = <String, _LogicalFrameAssembly>{};
   Timer? _fragmentCleanup;
 
+  /// Time-to-first-snapshot diagnostics: long-context sessions spend most of
+  /// their open time transferring the initial snapshot, so make the cost
+  /// visible in the protocol log.
+  final DateTime _createdAt = DateTime.now();
+  bool _firstSnapshotLogged = false;
+
   _SubscriptionBase(this._transport, this.state, this._logTag) {
     _transport.session.recovered.addListener(_onBridgeRecovered);
     _fragmentCleanup =
@@ -901,6 +907,17 @@ abstract class _SubscriptionBase<T extends ChangeNotifier> {
     if (_subscriptionId == null) {
       _stagedFrames.add(frame);
       return;
+    }
+    if (!_firstSnapshotLogged) {
+      final payload = frame['payload'];
+      if (payload is Map && payload['kind'] == 'snapshot') {
+        _firstSnapshotLogged = true;
+        final snapshot = payload['snapshot'];
+        final rows = snapshot is Map ? snapshot['rows'] : null;
+        _transport._log('[$_logTag] snapshot ready in '
+            '${DateTime.now().difference(_createdAt).inMilliseconds}ms'
+            '${rows is List ? ' (${rows.length} rows)' : ''}');
+      }
     }
     _acceptLogicalFrame(frame);
   }

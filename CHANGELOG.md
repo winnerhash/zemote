@@ -2,6 +2,12 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.6.1] - 2026-12-08
+
+### Changed
+- **中转 WebSocket 启用 permessage-deflate 压缩**：改用 dart:io 原生 WebSocket 与中转协商压缩（web_socket_channel 3.x 底层无压缩支持，此前手机↔中转链路裸传）。长上下文会话快照体积可达数 MB，这是打开长会话转圈的主要原因之一；桌面↔中转链路官方一直为压缩传输。中转不支持时自动回退，不影响连接。
+- 协议日志新增快照耗时观测（`[v4] snapshot ready in Xms (N rows)`），长会话打开耗时可见。
+
 ## [0.6.0] - 2026-10-20
 
 ### Changed
